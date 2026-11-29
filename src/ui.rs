@@ -63,7 +63,7 @@ impl Frontend for TerminalFrontend {
     }
 
     fn diagnostic(&self, message: &str) {
-        let _ = live::output(&format!("skills: {}\n", display(message)), true);
+        let _ = live::output(&format!("ag: {}\n", display(message)), true);
     }
 
     fn quota_status(&self, state: &str, message: &str) -> Result<()> {

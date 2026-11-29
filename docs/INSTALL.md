@@ -40,6 +40,21 @@ accepts images. A draft with attachments goes to the model even if the text
 looks like a slash command. Sent images are included in saved sessions and
 count toward the context limit.
 
+## Run agents in parallel
+
+Turns in the same directory wait for the active turn to finish rather than fail.
+Use **Esc** in interactive chat or **Ctrl+C** to cancel a wait. Independent Git
+worktrees can run in parallel. To create one and start a fresh session there:
+
+```sh
+git worktree add -b parallel-task ../parallel-task HEAD
+(cd ../parallel-task && ag)
+```
+
+Choose an unused branch and path. The worktree starts from the committed `HEAD`,
+not from uncommitted changes. `ag` never switches the current session or creates
+a worktree automatically; an agent can create one through the shell when needed.
+
 ## Sign in to Codex
 
 Run `ag login` to sign in with ChatGPT in your browser. If a browser does not

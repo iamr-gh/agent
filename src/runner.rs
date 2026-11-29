@@ -71,12 +71,44 @@ pub(crate) fn create(workspace: &Workspace, provider: Provider, model: String) -
 /// Cooperative checkout lease, released on close/crash. Lock the directory inode
 /// so aliases resolve to the same lock without adding files to the checkout.
 /// Independent worktrees have independent directory inodes and can run in parallel.
-pub(crate) struct WorkspaceLease {
+struct WorkspaceLease {
     _directory: File,
 }
 impl WorkspaceLease {
-    pub(crate) fn acquire(root: &Path) -> Result<Self> {
-        Self::try_acquire(root)?.ok_or_else(|| "workspace busy: another agent turn owns this checkout; wait or select a separate directory/Git worktree".into())
+    fn acquire(workspace: &Workspace) -> Result<Self> {
+        Self::wait(
+            &workspace.root,
+            &engine::INTERRUPTED,
+            || workspace.frontend.quota_check(),
+            || {
+                workspace.frontend.diagnostic("Waiting for another agent turn to finish with this workspace. Cancel to stop waiting.")
+            },
+        )
+    }
+
+    fn wait(
+        root: &Path,
+        cancelled: &AtomicBool,
+        check_frontend: impl Fn() -> Result<()>,
+        announce_wait: impl FnOnce(),
+    ) -> Result<Self> {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err(Cancelled.into());
+        }
+        if let Some(lease) = Self::try_acquire(root)? {
+            return Ok(lease);
+        }
+        announce_wait();
+        loop {
+            wait_until(
+                Instant::now() + Duration::from_millis(100),
+                cancelled,
+                &check_frontend,
+            )?;
+            if let Some(lease) = Self::try_acquire(root)? {
+                return Ok(lease);
+            }
+        }
     }
 
     fn try_acquire(root: &Path) -> Result<Option<Self>> {
@@ -175,19 +207,7 @@ impl ActiveTurn<'_> {
         wait_until(deadline, &engine::INTERRUPTED, check_frontend)?;
         // Discord reserves the checkout in its scheduler before Rust reacquires it.
         self.workspace.frontend.quota_ready()?;
-        loop {
-            engine::check_interrupt()?;
-            check_frontend()?;
-            if let Some(lease) = WorkspaceLease::try_acquire(&self.workspace.root)? {
-                self.lease = Some(lease);
-                break;
-            }
-            wait_until(
-                Instant::now() + Duration::from_millis(250),
-                &engine::INTERRUPTED,
-                check_frontend,
-            )?;
-        }
+        self.lease = Some(WorkspaceLease::acquire(self.workspace)?);
         engine::check_interrupt()?;
         *self.model.client = match (self.model.reload)(Provider::Codex) {
             Ok(client) => client,
@@ -238,7 +258,7 @@ pub(crate) fn turn(
     let state = RefCell::new(ActiveTurn {
         model,
         workspace,
-        lease: Some(WorkspaceLease::acquire(&workspace.root)?),
+        lease: Some(WorkspaceLease::acquire(workspace)?),
         recovery_pending: false,
     });
     engine::turn_compacting(
@@ -289,32 +309,64 @@ mod tests {
     use crate::tests::{Fixture, request, response};
 
     #[test]
-    fn checkout_lease_excludes_aliases_and_releases_on_drop() {
+    fn checkout_lease_waits_for_alias_and_leaves_other_directories_free() {
         let first = Fixture::new();
         let second = Fixture::new();
-        let lease = WorkspaceLease::acquire(&first.0.root).unwrap();
-        assert!(WorkspaceLease::acquire(&first.0.root.join(".")).is_err());
-        assert!(WorkspaceLease::acquire(&second.0.root).is_ok());
-        drop(lease);
-        assert!(WorkspaceLease::acquire(&first.0.root).is_ok());
+        let root = &first.0.root;
+        let owner = WorkspaceLease::try_acquire(root).unwrap().unwrap();
+        let owner = std::cell::Cell::new(Some(owner));
+        let polls = std::cell::Cell::new(0);
+        let waiter = WorkspaceLease::wait(
+            &root.join("."),
+            &AtomicBool::new(false),
+            || {
+                polls.set(polls.get() + 1);
+                if polls.get() == 2 {
+                    drop(owner.take());
+                }
+                Ok(())
+            },
+            || {
+                assert!(WorkspaceLease::try_acquire(root).unwrap().is_none());
+                assert!(
+                    WorkspaceLease::try_acquire(&second.0.root)
+                        .unwrap()
+                        .is_some()
+                );
+            },
+        )
+        .unwrap();
+        assert!(polls.get() >= 2);
+        assert!(WorkspaceLease::try_acquire(root).unwrap().is_none());
+        drop(waiter);
+        assert!(WorkspaceLease::try_acquire(root).unwrap().is_some());
     }
 
     #[test]
-    fn busy_checkout_never_calls_model_and_error_releases_lease() {
+    fn checkout_wait_observes_cancellation_and_frontend_errors() {
         let fixture = Fixture::new();
-        let lease = WorkspaceLease::acquire(&fixture.0.root).unwrap();
-        let result = turn(
-            &mut request(),
-            &fixture.0,
-            1,
-            1024 * 1024,
-            TurnModel::new(&mut Client::new(Provider::Openai, "dummy"), None),
-            |_, _| panic!("busy checkout must not compact"),
-            |_, _| panic!("busy checkout must not infer"),
-            |_| Ok(()),
+        let root = &fixture.0.root;
+        let _owner = WorkspaceLease::try_acquire(root).unwrap().unwrap();
+        let cancelled = AtomicBool::new(false);
+        let result = WorkspaceLease::wait(
+            root,
+            &cancelled,
+            || panic!("cancelled wait must not poll frontend"),
+            || cancelled.store(true, Ordering::Relaxed),
         );
-        assert!(result.unwrap_err().to_string().contains("workspace busy"));
-        drop(lease);
+        assert!(matches!(result, Err(error) if error.is::<Cancelled>()));
+        let result = WorkspaceLease::wait(
+            root,
+            &AtomicBool::new(false),
+            || Err("adapter disconnected".into()),
+            || {},
+        );
+        assert!(matches!(result, Err(error) if error.to_string() == "adapter disconnected"));
+    }
+
+    #[test]
+    fn turn_holds_checkout_and_releases_lease_on_error() {
+        let fixture = Fixture::new();
         assert!(
             turn(
                 &mut request(),
@@ -323,10 +375,22 @@ mod tests {
                 1024 * 1024,
                 TurnModel::new(&mut Client::new(Provider::Openai, "dummy"), None),
                 |_, _| Ok(Automatic::NotNeeded),
-                |_, _| Err("synthetic provider failure".into()),
+                |_, _| {
+                    assert!(
+                        WorkspaceLease::try_acquire(&fixture.0.root)
+                            .unwrap()
+                            .is_none()
+                    );
+                    Err("synthetic provider failure".into())
+                },
                 |_| Ok(())
             )
             .is_err()
+        );
+        assert!(
+            WorkspaceLease::try_acquire(&fixture.0.root)
+                .unwrap()
+                .is_some()
         );
         turn(
             &mut request(),
