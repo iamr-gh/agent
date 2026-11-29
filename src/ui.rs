@@ -256,24 +256,17 @@ fn outcome(name: &str, output: &str, is_error: bool) -> Option<String> {
     if name != "shell" {
         return None;
     }
-    let Some((status, streams)) = output
-        .strip_prefix("status: ")
-        .and_then(|text| text.split_once("\nstdout:\n"))
-    else {
-        return preview(output);
-    };
+    // Shell returns a structured result even for nonzero exits and timeouts.
+    let (status, streams) = output.strip_prefix("status: ")?.split_once("\nstdout:\n")?;
+    if status == "exit status: 0" {
+        return None;
+    }
     let (stdout, stderr) = streams.split_once("\nstderr:\n").unwrap_or((streams, ""));
-    let mut parts = Vec::new();
-    if status != "exit status: 0" {
-        parts.push(short(status, 80));
-    }
-    if let Some(text) = preview(stdout) {
-        parts.push(text);
-    }
-    if let Some(text) = preview(stderr) {
-        parts.push(format!("stderr: {text}"));
-    }
-    (!parts.is_empty()).then(|| format!("  {}", parts.join(" · ")))
+    let status = short(status, 80);
+    Some(match preview(stderr).or_else(|| preview(stdout)) {
+        Some(detail) => format!("Failed: {status} · {detail}"),
+        None => format!("Failed: {status}"),
+    })
 }
 
 /// Stream plain output; buffer each terminal role for Markdown parsing.
@@ -358,6 +351,7 @@ mod tests {
                 content: vec![
                     json!({"type":"reasoning", "text":"Consider **carefully**"}),
                     json!({"type":"text", "text":"A **bold** answer"}),
+                    json!({"type":"tool_call", "id":"shell-id", "name":"shell", "arguments":{"command":"git status"}}),
                     json!({"type":"tool_call", "id":"hidden-id", "name":"read_file", "arguments":{"path":"a.rs"}}),
                 ],
                 replay: Some(json!({"secret":"opaque-replay"})),
@@ -365,6 +359,7 @@ mod tests {
             llm_api::Message {
                 role: "user".into(),
                 content: vec![
+                    json!({"type":"tool_result", "id":"shell-id", "output":"status: exit status: 0\nstdout:\nshell-body\nstderr:\n", "is_error":false}),
                     json!({"type":"tool_result", "id":"hidden-id", "output":"file-body", "is_error":false}),
                 ],
                 replay: None,
@@ -382,10 +377,13 @@ mod tests {
             assert!(
                 rendered.ends_with(&format!("{}\n", styled("Reading a.rs", Style::Tool, color)))
             );
+            assert_eq!(rendered.matches("Running git status").count(), 1);
             for hidden in [
                 "hidden-id",
+                "shell-id",
                 "opaque-replay",
                 "file-body",
+                "shell-body",
                 "tool_call",
                 "tool_result",
                 "\u{1b}[31m",
@@ -527,24 +525,22 @@ mod tests {
     }
 
     #[test]
-    fn shell_summaries_keep_useful_output_and_failures_on_one_line() {
+    fn compact_shell_results_only_show_failures() {
         let output = "status: exit status: 1\nstdout:\none\ntwo\nstderr:\nfailed\n";
         assert_eq!(
-            outcome("shell", output, false).as_deref(),
-            Some("  exit status: 1 · one… · stderr: failed")
+            tool_end("shell", output, false, false).as_deref(),
+            Some("Failed: exit status: 1 · failed")
         );
-        let success = "status: exit status: 0\nstdout:\nhello\n\nstderr:\n";
-        assert_eq!(outcome("shell", success, false).as_deref(), Some("  hello"));
-        let silent = "status: exit status: 0\nstdout:\n\nstderr:\n";
-        assert_eq!(outcome("shell", silent, false), None);
+        let success = "status: exit status: 0\nstdout:\nhello\n\nstderr:\nwarning\n";
+        assert_eq!(tool_end("shell", success, false, false), None);
+        assert_eq!(
+            tool_end("shell", success, false, true).as_deref(),
+            Some(success)
+        );
         let timeout = "status: timeout (killed)\nstdout:\n\nstderr:\n";
         assert_eq!(
-            outcome("shell", timeout, false).as_deref(),
-            Some("  timeout (killed)")
-        );
-        assert_eq!(
-            tool_end("shell", output, false, true).as_deref(),
-            Some(output)
+            tool_end("shell", timeout, false, false).as_deref(),
+            Some("Failed: timeout (killed)")
         );
     }
 
