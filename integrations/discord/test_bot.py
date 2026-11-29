@@ -139,13 +139,11 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(options["suppress_embeds"])
 
     async def test_oversize_opening_prompt_is_attached_in_full(self):
-        interaction = self.interaction()
         self.thread.id = 4321
         parent = SimpleNamespace(create_thread=AsyncMock(return_value=self.thread))
-        interaction.original_response = AsyncMock(return_value=parent)
         prompt = "😀" * 1000 + "\n\n@everyone\n"
         with patch.object(self.client, "enqueue", AsyncMock()) as enqueue:
-            await self.client.open_session(interaction, prompt, True, 7, bot.WORKSPACE)
+            await self.client.open_session(parent, prompt, True, 7, bot.WORKSPACE)
         self.thread.send.assert_awaited_once()
         self.assertEqual(self.thread.send.await_args.args, ("**Request:** Full prompt attached.",))
         attachment = self.thread.send.await_args.kwargs["file"]
@@ -155,6 +153,49 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         finally:
             attachment.close()
         enqueue.assert_awaited_once_with(self.thread, prompt, self.thread.send.return_value)
+
+    def mention_message(self, content):
+        return SimpleNamespace(
+            id=5678, content=content, author=SimpleNamespace(id=bot.OWNER_ID, bot=False),
+            guild=object(), channel=SimpleNamespace(send=AsyncMock()),
+            create_thread=AsyncMock(return_value=self.thread),
+        )
+
+    async def test_mention_opens_one_thread_with_default_policy(self):
+        self.thread.id = 4321
+        prompt = "Describe this project\nKeep it short."
+        message = self.mention_message(f"<@!123> {prompt}")
+        with patch.object(bot.discord, "TextChannel", SimpleNamespace), \
+                patch.object(self.client._connection, "user", SimpleNamespace(id=123)), \
+                patch.object(self.client, "enqueue", AsyncMock()) as enqueue:
+            self.client.reloading = True
+            await self.client.on_message(message)
+            message.channel.send.assert_awaited_once_with(bot.RELOAD_NOTICE)
+            message.create_thread.assert_not_awaited()
+            self.client.reloading = False
+            await self.client.on_message(message)
+            await self.client.on_message(message)
+        message.create_thread.assert_awaited_once_with(
+            name="Agent: Describe this project Keep it short.", auto_archive_duration=1440)
+        enqueue.assert_awaited_once_with(self.thread, prompt, self.thread.send.return_value)
+        self.assertEqual(self.client.db.execute(
+            "SELECT auto_approve, max_turns, workspace FROM sessions WHERE thread=?", (self.thread.id,)
+        ).fetchone(), (1, 50, str(bot.WORKSPACE)))
+
+    async def test_only_owner_bot_mentions_with_text_open_threads(self):
+        messages = [self.mention_message(text) for text in (
+            "Unaddressed prompt", "The agent is <@123>", "<@999> Wrong bot", "<@123>  ",
+            "<@123> Not owner", "<@123> Bot message", "<@123> DM",
+        )]
+        messages[4].author.id = 42
+        messages[5].author.bot = True
+        messages[6].guild = None
+        with patch.object(bot.discord, "TextChannel", SimpleNamespace), \
+                patch.object(self.client._connection, "user", SimpleNamespace(id=123)):
+            for message in messages:
+                await self.client.on_message(message)
+                message.create_thread.assert_not_awaited()
+        self.assertEqual(self.client.db.execute("SELECT COUNT(*) FROM seen").fetchone(), (0,))
 
     async def test_owner_can_change_persistent_thread_policy(self):
         await self.client.settings(self.interaction(), True, 7)

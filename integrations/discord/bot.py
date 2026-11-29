@@ -1,7 +1,7 @@
 """Single-owner Discord frontend. Start with the private venv described in docs/DISCORD.md."""
 import asyncio
 from collections import deque
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 import io
 import json
 import os
@@ -21,6 +21,8 @@ CONFIG = Path.home() / ".config/agent/discord.env"
 STATE = Path.home() / ".agent/discord"
 RELOAD_NOTICE = "The bot is reloading after queued work finishes. This prompt was not queued; resend once it reconnects."
 MESSAGE_LIMIT = 2000
+DEFAULT_AUTO_APPROVE = True
+DEFAULT_MAX_TURNS = 50
 
 
 def read_token(path=CONFIG):
@@ -167,7 +169,8 @@ class AgentBot(discord.Client):
     @app_commands.describe(auto_approve="Allow shell and file changes without buttons (full local privileges)",
                            max_turns="Maximum model calls per prompt, not a tool-call or cost cap (1–100)")
     async def start_session(self, interaction: discord.Interaction, prompt: str,
-                            auto_approve: bool = True, max_turns: app_commands.Range[int, 1, 100] = 50,
+                            auto_approve: bool = DEFAULT_AUTO_APPROVE,
+                            max_turns: app_commands.Range[int, 1, 100] = DEFAULT_MAX_TURNS,
                             workspace: str = ""):
         if interaction.user.id != OWNER_ID or interaction.guild is None:
             await interaction.response.send_message("Not authorized; use your server.", ephemeral=True)
@@ -189,23 +192,28 @@ class AgentBot(discord.Client):
         except (OSError, ValueError) as error:
             await interaction.response.send_message(str(error), ephemeral=True)
             return
-        task = asyncio.current_task()
-        self.opening.add(task)
-        try:
-            await self.open_session(interaction, prompt, auto_approve, max_turns, root)
-        finally:
-            self.opening.remove(task)
-
-    async def open_session(self, interaction, prompt, auto_approve, max_turns, root):
         mode = ("Tools are approved automatically with full local privileges" if auto_approve
                 else "I'll ask before running shell commands or changing files")
         preview = discord.utils.escape_markdown(prompt_preview(prompt, 240), ignore_links=False)
-        await interaction.response.send_message(
-            f"**Request:** {preview}\n\n"
-            f"Reply in this thread to keep going. {mode}. Up to {max_turns} model calls per message. Not a sandbox.",
-            allowed_mentions=discord.AllowedMentions.none(), suppress_embeds=True,
-        )
-        message = await interaction.original_response()
+        with self.track_opening():
+            await interaction.response.send_message(
+                f"**Request:** {preview}\n\n"
+                f"Reply in this thread to keep going. {mode}. Up to {max_turns} model calls per message. Not a sandbox.",
+                allowed_mentions=discord.AllowedMentions.none(), suppress_embeds=True,
+            )
+            message = await interaction.original_response()
+            await self.open_session(message, prompt, auto_approve, max_turns, root)
+
+    @contextmanager
+    def track_opening(self):
+        task = asyncio.current_task()
+        self.opening.add(task)
+        try:
+            yield
+        finally:
+            self.opening.remove(task)
+
+    async def open_session(self, message, prompt, auto_approve, max_turns, root):
         title = prompt_preview(prompt, 60)
         thread = await message.create_thread(name=f"Agent: {title}" if title else "Agent session", auto_archive_duration=1440)
         request = f"**Request:**\n{prompt}"
@@ -245,6 +253,9 @@ class AgentBot(discord.Client):
     async def on_message(self, message):
         if message.author.bot or message.author.id != OWNER_ID or message.guild is None:
             return
+        if isinstance(message.channel, discord.TextChannel):
+            await self.start_from_mention(message)
+            return
         if not isinstance(message.channel, discord.Thread) or not message.content.strip():
             return
         if not self.db.execute("SELECT 1 FROM sessions WHERE thread=?", (message.channel.id,)).fetchone():
@@ -255,6 +266,26 @@ class AgentBot(discord.Client):
         if self.seen(message.id):
             return
         await self.enqueue(message.channel, message.content, message)
+
+    async def start_from_mention(self, message):
+        if self.user is None:
+            return
+        text = message.content.lstrip()
+        for prefix in (f"<@{self.user.id}>", f"<@!{self.user.id}>"):
+            if text.startswith(prefix):
+                prompt = text[len(prefix):].lstrip()
+                break
+        else:
+            return
+        if not prompt:
+            return
+        if self.reloading:
+            await message.channel.send(RELOAD_NOTICE)
+            return
+        if self.seen(message.id):
+            return
+        with self.track_opening():
+            await self.open_session(message, prompt, DEFAULT_AUTO_APPROVE, DEFAULT_MAX_TURNS, WORKSPACE)
 
     async def enqueue(self, thread, prompt, message):
         if thread.id in self.drains:
