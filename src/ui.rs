@@ -54,19 +54,10 @@ impl Frontend for TerminalFrontend {
         tool_activity(&tool_start(number, name, args, self.verbose));
     }
 
-    fn tool_finished(
-        &self,
-        number: usize,
-        name: &str,
-        output: &str,
-        is_error: bool,
-        elapsed: Duration,
-    ) {
-        let mut summary = tool_end(number, name, output, is_error, self.verbose);
-        if !self.verbose {
-            summary.push_str(&format!(" · {:.1}s", elapsed.as_secs_f64()));
+    fn tool_finished(&self, _: usize, name: &str, output: &str, is_error: bool, _: Duration) {
+        if let Some(summary) = tool_end(name, output, is_error, self.verbose) {
+            tool_activity(&summary);
         }
-        tool_activity(&summary);
     }
 
     fn diagnostic(&self, message: &str) {
@@ -136,15 +127,15 @@ fn tool_start(number: usize, name: &str, args: &Value, verbose: bool) -> String 
             display(&args.to_string())
         )
     } else {
-        format!("[{number}] {}", label(name, args))
+        label(name, args)
     }
 }
 
-fn tool_end(number: usize, name: &str, output: &str, is_error: bool, verbose: bool) -> String {
+fn tool_end(name: &str, output: &str, is_error: bool, verbose: bool) -> Option<String> {
     if verbose {
-        display(&limited(output))
+        Some(display(&limited(output)))
     } else {
-        format!("[{number}] {}", outcome(name, output, is_error))
+        outcome(name, output, is_error)
     }
 }
 
@@ -179,7 +170,7 @@ fn render_history(messages: &[llm_api::Message], color: bool, verbose: bool) -> 
                     output.push_str(&stream.finish());
                     number += 1;
                     let name = block["name"].as_str().unwrap_or("unknown");
-                    calls.insert(block["id"].as_str().unwrap_or(""), (number, name));
+                    calls.insert(block["id"].as_str().unwrap_or(""), name);
                     output.push_str(&styled(
                         &tool_start(number, name, &block["arguments"], verbose),
                         Style::Tool,
@@ -189,27 +180,24 @@ fn render_history(messages: &[llm_api::Message], color: bool, verbose: bool) -> 
                 }
                 Some("tool_result") => {
                     output.push_str(&stream.finish());
-                    let (number, name) = calls
+                    let name = calls
                         .get(block["id"].as_str().unwrap_or(""))
                         .copied()
-                        .unwrap_or((0, "unknown"));
+                        .unwrap_or("unknown");
                     let raw = &block["output"];
                     let text = raw
                         .as_str()
                         .map(str::to_owned)
                         .unwrap_or_else(|| raw.to_string());
-                    output.push_str(&styled(
-                        &tool_end(
-                            number,
-                            name,
-                            &text,
-                            block["is_error"].as_bool().unwrap_or(false),
-                            verbose,
-                        ),
-                        Style::Tool,
-                        color,
-                    ));
-                    output.push('\n');
+                    if let Some(summary) = tool_end(
+                        name,
+                        &text,
+                        block["is_error"].as_bool().unwrap_or(false),
+                        verbose,
+                    ) {
+                        output.push_str(&styled(&summary, Style::Tool, color));
+                        output.push('\n');
+                    }
                 }
                 _ => {} // Opaque/unsupported blocks are not terminal output.
             }
@@ -244,72 +232,55 @@ fn short(value: &str, width: usize) -> String {
     }
 }
 
-pub fn label(name: &str, args: &Value) -> String {
-    let target = args[if name == "shell" { "command" } else { "path" }]
-        .as_str()
-        .unwrap_or("?");
-    match name {
-        "read_file" => format!(
-            "read {} (line {}, up to {})",
-            short(target, 90),
-            args["start_line"].as_u64().unwrap_or(1),
-            args["line_count"].as_u64().unwrap_or(200).min(2000)
-        ),
-        "edit_file" => format!("edit {}", short(target, 90)),
-        "write_file" => format!("write {}", short(target, 90)),
-        "shell" => format!("$ {}", short(target, 100)),
-        _ => short(name, 90),
-    }
+fn label(name: &str, args: &Value) -> String {
+    let (action, key) = match name {
+        "read_file" => ("Reading", "path"),
+        "edit_file" => ("Editing", "path"),
+        "write_file" => ("Writing", "path"),
+        "shell" => ("Running", "command"),
+        "load_skill" => ("Loading skill", "name"),
+        _ => return short(name, 90),
+    };
+    format!("{action} {}", short(args[key].as_str().unwrap_or("?"), 90))
 }
 
-fn preview(value: &str) -> String {
-    let lines: Vec<_> = value.lines().collect();
-    let mut result = String::new();
-    for line in lines.iter().take(3) {
-        result.push_str(&format!("\n    {}", short(line, 120)));
+fn preview(value: &str) -> Option<String> {
+    let mut lines = value.lines().map(str::trim).filter(|line| !line.is_empty());
+    let mut head = short(lines.next()?, 80);
+    if lines.next().is_some() && !head.ends_with('…') {
+        head.push('…');
     }
-    if lines.len() > 3 {
-        result.push_str(&format!(
-            "\n    … {} more lines (--verbose for details)",
-            lines.len() - 3
-        ));
-    }
-    result
+    Some(head)
 }
 
-pub fn outcome(name: &str, output: &str, is_error: bool) -> String {
+fn outcome(name: &str, output: &str, is_error: bool) -> Option<String> {
     if is_error {
-        return format!("error{}", preview(output));
+        return Some(match preview(output) {
+            Some(detail) => format!("Failed: {detail}"),
+            None => "Failed".into(),
+        });
     }
-    match name {
-        "read_file" => format!(
-            "done · {} lines, {} bytes{}",
-            output.lines().count(),
-            output.len(),
-            if output.contains("\n[truncated]") {
-                " (truncated)"
-            } else {
-                ""
-            }
-        ),
-        "write_file" | "edit_file" => "done · written".into(),
-        "shell" => {
-            if let Some((status, streams)) = output.split_once("\nstdout:\n") {
-                if let Some((stdout, stderr)) = streams.split_once("\nstderr:\n") {
-                    let mut result = short(status, 120);
-                    for (label, stream) in [("stdout", stdout), ("stderr", stderr)] {
-                        if !stream.trim().is_empty() {
-                            result
-                                .push_str(&format!("\n    {label}:{}", preview(stream.trim_end())));
-                        }
-                    }
-                    return result;
-                }
-            }
-            format!("done{}", preview(output))
-        }
-        _ => format!("done{}", preview(output)),
+    if name != "shell" {
+        return None;
     }
+    let Some((status, streams)) = output
+        .strip_prefix("status: ")
+        .and_then(|text| text.split_once("\nstdout:\n"))
+    else {
+        return preview(output);
+    };
+    let (stdout, stderr) = streams.split_once("\nstderr:\n").unwrap_or((streams, ""));
+    let mut parts = Vec::new();
+    if status != "exit status: 0" {
+        parts.push(short(status, 80));
+    }
+    if let Some(text) = preview(stdout) {
+        parts.push(text);
+    }
+    if let Some(text) = preview(stderr) {
+        parts.push(format!("stderr: {text}"));
+    }
+    (!parts.is_empty()).then(|| format!("  {}", parts.join(" · ")))
 }
 
 /// Stream plain output; buffer each terminal role for Markdown parsing.
@@ -415,12 +386,9 @@ mod tests {
                 + &stream.finish();
             assert!(rendered.contains(&expected));
             assert!(rendered.contains(&styled("> **question**\\u{1b}[31m", Style::Input, color)));
-            assert!(rendered.contains(&styled(
-                &tool_start(1, "read_file", &json!({"path":"a.rs"}), false),
-                Style::Tool,
-                color
-            )));
-            assert!(rendered.contains("[1] done · 1 lines, 9 bytes"));
+            assert!(
+                rendered.ends_with(&format!("{}\n", styled("Reading a.rs", Style::Tool, color)))
+            );
             for hidden in [
                 "hidden-id",
                 "opaque-replay",
@@ -546,14 +514,14 @@ mod tests {
                 "edit_file",
                 &json!({"path":"a.rs", "new_string":"secret body"})
             ),
-            "edit a.rs"
+            "Editing a.rs"
         );
         assert_eq!(
             label(
                 "read_file",
                 &json!({"path":"a.rs", "start_line":5, "line_count":2})
             ),
-            "read a.rs (line 5, up to 2)"
+            "Reading a.rs"
         );
         let command = label(
             "shell",
@@ -566,19 +534,35 @@ mod tests {
     }
 
     #[test]
-    fn summaries_preserve_status_and_both_streams() {
-        let output = "status: exit status: 1\nstdout:\none\ntwo\nthree\nfour\nstderr:\nfailed\n";
-        let rendered = outcome("shell", output, false);
-        assert!(rendered.contains("exit status: 1"));
-        assert!(rendered.contains("1 more lines"));
-        assert!(rendered.contains("stderr:\n    failed"));
-        assert!(!rendered.contains("four"));
-        assert!(outcome("shell", "denied by user", true).starts_with("error"));
+    fn shell_summaries_keep_useful_output_and_failures_on_one_line() {
+        let output = "status: exit status: 1\nstdout:\none\ntwo\nstderr:\nfailed\n";
         assert_eq!(
-            outcome("read_file", "1\ta\n", false),
-            "done · 1 lines, 4 bytes"
+            outcome("shell", output, false).as_deref(),
+            Some("  exit status: 1 · one… · stderr: failed")
         );
-        assert!(outcome("read_file", "1\ta\n[truncated]", false).contains("(truncated)"));
-        assert!(outcome("shell", "x", false).contains('x'));
+        let success = "status: exit status: 0\nstdout:\nhello\n\nstderr:\n";
+        assert_eq!(outcome("shell", success, false).as_deref(), Some("  hello"));
+        let silent = "status: exit status: 0\nstdout:\n\nstderr:\n";
+        assert_eq!(outcome("shell", silent, false), None);
+        let timeout = "status: timeout (killed)\nstdout:\n\nstderr:\n";
+        assert_eq!(
+            outcome("shell", timeout, false).as_deref(),
+            Some("  timeout (killed)")
+        );
+        assert_eq!(
+            tool_end("shell", output, false, true).as_deref(),
+            Some(output)
+        );
+    }
+
+    #[test]
+    fn file_tools_only_show_a_result_on_failure_in_compact_mode() {
+        for name in ["read_file", "write_file", "edit_file"] {
+            assert_eq!(outcome(name, "result", false), None);
+            assert_eq!(
+                outcome(name, "denied by user\nmore details", true).as_deref(),
+                Some("Failed: denied by user…")
+            );
+        }
     }
 }
