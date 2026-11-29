@@ -70,9 +70,7 @@ On a styled terminal, `termimad` renders buffered Markdown for answers and reaso
 
 Tool output is compact by default; `--verbose` shows full arguments and bounded results. Untrusted control characters are escaped before presentation. The session picker additionally flattens whitespace and clips entries by display width.
 
-Interactive chat keeps the controlling terminal in noncanonical, no-echo mode during both input and model/tool output. While the agent works, a visible input area shows pending messages and supports the same editing keys as the idle prompt. Enter queues a follow-up for after the turn; Tab submits the draft as steering. Up from an empty draft selects pending messages; Tab promotes the selection, `e` edits it, and Delete removes it. Slash commands remain queued for the CLI. Pending status progresses from Queued to Steering pending to Delivered.
-
-Steering never cancels an in-flight request or tool. At the next model/tool boundary, the engine settles any remaining stale tool calls with explicit skipped results, appends guidance, checkpoints it, and acknowledges delivery before reconsidering. Native assistant replay and ordered tool-result pairing are preserved. Delivered means checkpointed into conversation context, not that the model has acted on it.
+Interactive chat keeps the controlling terminal in noncanonical, no-echo mode during both input and model/tool output. While the agent works, a visible input area shows pending messages. Enter queues a follow-up for after the turn. Up from an empty draft selects pending messages; `e` edits the selection and Delete removes it. Slash commands remain queued for the CLI. Messages are marked Delivered when taken off the queue for submission, not when the model responds.
 
 An unfinished draft and its cursor survive turns. Esc interrupts active work, preserves the draft and pending messages, and pauses automatic queue draining; send a typed continuation or select and explicitly send a pending message. Other preserved messages remain paused. Ctrl-C cancels and discards pending input and the draft. Pending input is in memory only, not saved until submitted to the conversation.
 

@@ -1,4 +1,4 @@
-//! Visible pending messages and cooperative steering for the terminal frontend.
+//! Visible pending messages for the terminal frontend.
 //! Only this reader owns input during a turn; approvals temporarily suspend it.
 use super::{input, styles_enabled};
 use crate::{INTERRUPTED, Result};
@@ -16,22 +16,11 @@ thread_local! {
     static ACTIVE: RefCell<Option<Arc<Mutex<Screen>>>> = const { RefCell::new(None) };
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Delivery {
-    Queued,
-    Steering,
-    Delivering,
-}
-struct Pending {
-    text: String,
-    delivery: Delivery,
-}
-
 #[derive(Default)]
 pub(super) struct Typing {
     draft: input::Draft,
     history: Vec<String>,
-    pending: VecDeque<Pending>,
+    pending: VecDeque<String>,
     delivered: VecDeque<String>,
     selected: Option<usize>,
     held: bool,
@@ -53,17 +42,14 @@ impl Typing {
 
     fn send_selected(&mut self) {
         if let Some(index) = self.selected.take() {
-            if self.pending[index].delivery == Delivery::Delivering {
-                return;
-            }
             let message = self.pending.remove(index).unwrap();
-            self.ready = Some(message.text.clone());
-            self.delivered(message.text);
+            self.ready = Some(message.clone());
+            self.delivered(message);
             self.held &= !self.pending.is_empty();
         }
     }
 
-    fn submit(&mut self, line: String, steer: bool, working: bool) {
+    fn submit(&mut self, line: String, working: bool) {
         input::remember(&mut self.history, &line);
         self.draft.history_end(&self.history);
         self.selected = None;
@@ -73,34 +59,12 @@ impl Typing {
             }
             self.ready = Some(line);
         } else if !line.trim().is_empty() || line.is_empty() {
-            // Slash commands belong to the CLI, never to engine-level steering.
-            let delivery = if steer && !line.trim_start().starts_with('/') {
-                Delivery::Steering
-            } else {
-                Delivery::Queued
-            };
-            self.pending.push_back(Pending {
-                text: line,
-                delivery,
-            });
+            self.pending.push_back(line);
         }
     }
 
     fn key(&mut self, byte: u8, working: bool) {
         if byte == b'\t' {
-            if let Some(index) = self.selected.take() {
-                if !working {
-                    self.selected = Some(index);
-                    self.send_selected();
-                } else if self.pending[index].delivery == Delivery::Queued
-                    && !self.pending[index].text.trim_start().starts_with('/')
-                {
-                    self.pending[index].delivery = Delivery::Steering;
-                }
-            } else if !self.draft.editor.line.trim().is_empty() {
-                let line = self.draft.key(b'\r', &self.history).unwrap();
-                self.submit(line, true, working);
-            }
             return;
         }
         if self.selected.is_some() {
@@ -112,11 +76,9 @@ impl Typing {
                 }
                 b'e' => {
                     let index = self.selected.take().unwrap();
-                    if self.pending[index].delivery != Delivery::Delivering {
-                        let message = self.pending.remove(index).unwrap();
-                        for byte in message.text.trim_end_matches('\n').bytes() {
-                            self.draft.key(byte, &self.history);
-                        }
+                    let message = self.pending.remove(index).unwrap();
+                    for byte in message.trim_end_matches('\n').bytes() {
+                        self.draft.key(byte, &self.history);
                     }
                 }
                 _ => {
@@ -127,7 +89,7 @@ impl Typing {
             return;
         }
         if let Some(line) = self.draft.key(byte, &self.history) {
-            self.submit(line, false, working);
+            self.submit(line, working);
         }
     }
 
@@ -149,9 +111,7 @@ impl Typing {
                 }
                 b"[3~" if self.selected.is_some() => {
                     let index = self.selected.take().unwrap();
-                    if self.pending[index].delivery != Delivery::Delivering {
-                        self.pending.remove(index);
-                    }
+                    self.pending.remove(index);
                     return;
                 }
                 _ => {}
@@ -166,9 +126,9 @@ impl Typing {
     pub(super) fn read_line(&mut self) -> Result<String> {
         if !self.held {
             if let Some(message) = self.pending.pop_front() {
-                eprint!("> {}", super::display(&message.text));
-                self.delivered(message.text.clone());
-                return Ok(message.text);
+                eprint!("> {}", super::display(&message));
+                self.delivered(message.clone());
+                return Ok(message);
             }
         }
         if self.held && Self::supported() {
@@ -249,19 +209,6 @@ impl Typing {
             stop,
             reader: Some(reader),
         })
-    }
-
-    fn acknowledge(&mut self, count: usize) {
-        for _ in 0..count {
-            if let Some(index) = self
-                .pending
-                .iter()
-                .position(|m| m.delivery == Delivery::Delivering)
-            {
-                let message = self.pending.remove(index).unwrap();
-                self.delivered(message.text);
-            }
-        }
     }
 }
 
@@ -377,11 +324,6 @@ impl Screen {
         if self.working {
             self.escaped = true;
             self.typing.held = true;
-            for message in &mut self.typing.pending {
-                if message.delivery == Delivery::Steering {
-                    message.delivery = Delivery::Queued;
-                }
-            }
             self.typing.selected = None;
             self.accepting = false;
             INTERRUPTED.store(true, Ordering::Relaxed);
@@ -417,11 +359,7 @@ impl Screen {
             } else {
                 self.typing.key(byte, self.working);
                 if self.typing.ready.is_some()
-                    || self
-                        .typing
-                        .pending
-                        .back()
-                        .is_some_and(|m| m.text.is_empty())
+                    || self.typing.pending.back().is_some_and(String::is_empty)
                 {
                     self.accepting = false;
                 }
@@ -458,11 +396,15 @@ impl Screen {
         let label = if self.quota_footer.is_some() {
             self.quota_footer
         } else if self.typing.selected.is_some() {
-            Some("Tab: steer | e: edit | Del: remove")
+            if self.working {
+                Some("e: edit | Del: remove")
+            } else {
+                Some("Enter: send | e: edit | Del: remove")
+            }
         } else if !self.working {
-            Some("Paused | ↑: select pending | Enter/Tab: send")
+            Some("Paused | ↑: select pending | Enter: send")
         } else {
-            Some("Enter: queue · Tab: steer · Esc: interrupt")
+            Some("Enter: queue · Esc: interrupt")
         };
         let footer_rows = if label.is_none() {
             0
@@ -538,13 +480,8 @@ impl Typing {
             if selected {
                 selected_row = Some(rows.len());
             }
-            let status = if message.delivery == Delivery::Queued {
-                "Queued"
-            } else {
-                "Steering pending"
-            };
-            let safe = super::display(message.text.trim_end()).replace(['\n', '\t'], " ");
-            let text = format!("{} {}: {safe}", if selected { "▶" } else { "·" }, status);
+            let safe = super::display(message.trim_end()).replace(['\n', '\t'], " ");
+            let text = format!("{} Queued: {safe}", if selected { "▶" } else { "·" });
             let wrapped = input::wrapped_rows(&text, width);
             let limit = if selected { slots } else { 2.min(slots) };
             let truncated = wrapped.len() > limit;
@@ -575,40 +512,6 @@ impl Typing {
         );
         rows.into_iter().skip(start).take(slots).collect()
     }
-}
-
-pub(super) fn steering() -> Result<Vec<String>> {
-    ACTIVE.with(|active| {
-        let Some(screen) = active.borrow().clone() else {
-            return Ok(Vec::new());
-        };
-        let mut screen = screen.lock().unwrap();
-        if screen.paused {
-            return Ok(Vec::new());
-        }
-        screen.drain()?;
-        crate::check_interrupt()?;
-        let mut messages = Vec::new();
-        for message in &mut screen.typing.pending {
-            if message.delivery != Delivery::Queued {
-                message.delivery = Delivery::Delivering;
-                messages.push(message.text.clone());
-            }
-        }
-        Ok(messages)
-    })
-}
-
-pub(super) fn steering_delivered(count: usize) {
-    ACTIVE.with(|active| {
-        if let Some(screen) = active.borrow().as_ref() {
-            let mut screen = screen.lock().unwrap();
-            screen.typing.acknowledge(count);
-            if let Err(error) = screen.paint(&mut io::stderr().lock()) {
-                screen.error = Some(error);
-            }
-        }
-    });
 }
 
 pub(super) fn quota_notice(text: &str, footer: Option<&'static str>) -> io::Result<()> {
@@ -668,47 +571,29 @@ mod tests {
     }
 
     #[test]
-    fn queued_messages_stay_visible_and_promote_without_duplicate_submission() {
-        let mut typing = Typing::default();
-        type_text(&mut typing, "first\nsecond\n", true);
-        let rows = typing.list_rows(80, 5).join("\n");
-        assert!(rows.contains("Queued: first"));
-        assert!(rows.contains("Queued: second"));
-        typing.sequence(b"[A");
-        typing.key(b'\t', true);
-        assert!(typing.pending[1].delivery == Delivery::Steering);
-        assert_eq!(typing.pending.len(), 2);
-        assert!(
-            typing
-                .list_rows(80, 5)
-                .join("\n")
-                .contains("Steering pending: second")
-        );
-        type_text(&mut typing, "third\t", true);
-        assert_eq!(typing.pending[2].text, "third\n");
-        assert!(typing.pending[2].delivery == Delivery::Steering);
+    fn tab_leaves_draft_and_pending_selection_unchanged() {
+        for working in [true, false] {
+            let mut typing = Typing::default();
+            type_text(&mut typing, "first\nsecond\n", true);
+            typing.sequence(b"[A");
+            typing.key(b'\t', working);
+            assert_eq!(typing.selected, Some(1));
+            assert_eq!(typing.pending, ["first\n", "second\n"]);
+            assert!(typing.ready.is_none());
+            assert!(typing.delivered.is_empty());
+
+            type_text(&mut typing, "third\t", working);
+            assert_eq!(typing.draft.editor.line, "third");
+            assert_eq!(typing.pending, ["first\n", "second\n"]);
+            assert!(typing.ready.is_none());
+        }
     }
 
     #[test]
-    fn acknowledgement_does_not_consume_a_message_promoted_during_checkpoint() {
+    fn paused_selection_edits_removes_or_explicitly_sends() {
         let mut typing = Typing::default();
-        type_text(&mut typing, "older\naccepted\t", true);
-        typing.pending[1].delivery = Delivery::Delivering;
-        typing.sequence(b"[A");
-        typing.sequence(b"[A");
-        typing.key(b'\t', true);
-        typing.acknowledge(1);
-        assert_eq!(typing.pending.len(), 1);
-        assert_eq!(typing.pending[0].text, "older\n");
-        assert!(typing.pending[0].delivery == Delivery::Steering);
-        assert_eq!(typing.delivered[0], "accepted\n");
-    }
-
-    #[test]
-    fn paused_selection_edits_removes_or_explicitly_sends_and_commands_stay_queued() {
-        let mut typing = Typing::default();
-        type_text(&mut typing, "first\nsecond\n/quit\t", true);
-        assert!(typing.pending[2].delivery == Delivery::Queued);
+        type_text(&mut typing, "first\nsecond\n/quit\n", true);
+        assert_eq!(typing.pending[2], "/quit\n");
         typing.held = true;
         typing.sequence(b"[A");
         typing.sequence(b"[3~");
@@ -719,9 +604,8 @@ mod tests {
         type_text(&mut typing, " edited\n", false);
         assert_eq!(typing.ready.take().unwrap(), "second edited\n");
         assert!(typing.held);
-        typing.held = true;
         typing.sequence(b"[A");
-        typing.key(b'\t', false);
+        typing.key(b'\n', false);
         assert_eq!(typing.ready.unwrap(), "first\n");
         assert!(typing.pending.is_empty());
     }

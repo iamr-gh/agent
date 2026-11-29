@@ -85,14 +85,6 @@ impl Frontend for TerminalFrontend {
         live::quota_notice(&format!("\n[{notice}] {}\n\n", display(message)), footer)?;
         Ok(())
     }
-
-    fn steering(&self) -> Result<Vec<String>> {
-        live::steering()
-    }
-
-    fn steering_delivered(&self, count: usize) {
-        live::steering_delivered(count);
-    }
 }
 
 pub fn styles_enabled(terminal: bool) -> bool {

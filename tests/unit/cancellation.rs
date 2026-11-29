@@ -598,37 +598,39 @@ fn live_typeahead_cannot_answer_an_approval_and_draft_is_restored() {
 }
 
 #[test]
-fn tab_promotes_visible_pending_and_skips_tools_after_the_running_request() {
+fn tab_on_pending_selection_does_not_reorder_the_queue_or_skip_tools() {
     let fixture = Fixture::new();
     let server = Server::new();
     let mut process = Process::spawn(&fixture, &server.endpoint(), true, false);
     process.expect("> ");
     process.send("first\n");
     let (stream, _) = server.request();
-    process.send("deferred\nnew direction\n\x1b[A\t");
-    process.expect("Steering pending: new direction");
-    assert!(matches!(server.0.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
-    // Steering must neither cancel this request nor execute its now-stale tool.
+    process.send("second\nthird\n\x1b[A\t");
+    process.expect("▶ Queued: third");
     tool(
         stream,
         "write_file",
-        json!({"path":"stale", "content":"bad"}),
+        json!({"path":"written", "content":"ok"}),
     );
     let (stream, body) = server.request();
-    assert_user_text(&body, "new direction\n");
-    assert!(body.to_string().contains("superseded by user steering"));
-    assert!(!fixture.0.root.join("stale").exists());
-    process.expect("Delivered: new direction");
+    assert_eq!(
+        fs::read_to_string(fixture.0.root.join("written")).unwrap(),
+        "ok"
+    );
+    assert_user_text(&body, "first\n");
     done(stream);
     let (stream, body) = server.request();
-    assert_user_text(&body, "deferred\n");
+    assert_user_text(&body, "second\n");
+    done(stream);
+    let (stream, body) = server.request();
+    assert_user_text(&body, "third\n");
     done(stream);
     process.expect("> ");
     process.quit();
 }
 
 #[test]
-fn draft_steering_waits_for_running_shell_and_skips_the_rest_of_its_batch() {
+fn tab_leaves_the_draft_unsent_during_a_tool_batch() {
     let fixture = Fixture::new();
     let server = Server::new();
     let mut process = Process::spawn(&fixture, &server.endpoint(), true, false);
@@ -640,8 +642,8 @@ fn draft_steering_waits_for_running_shell_and_skips_the_rest_of_its_batch() {
         json!([
             {"type":"function_call","id":"f1","call_id":"running","name":"shell",
              "arguments":json!({"command":"printf started > started; while [ ! -f release ]; do sleep 0.01; done; printf completed > completed"}).to_string()},
-            {"type":"function_call","id":"f2","call_id":"stale","name":"write_file",
-             "arguments":json!({"path":"stale","content":"bad"}).to_string()}
+            {"type":"function_call","id":"f2","call_id":"next","name":"write_file",
+             "arguments":json!({"path":"next","content":"ok"}).to_string()}
         ]),
     );
     let deadline = Instant::now() + LIMIT;
@@ -649,15 +651,18 @@ fn draft_steering_waits_for_running_shell_and_skips_the_rest_of_its_batch() {
         assert!(Instant::now() < deadline, "shell did not start");
         thread::sleep(Duration::from_millis(5));
     }
-    process.send("change direction\t");
-    process.expect("Steering pending: change direction");
-    assert!(matches!(server.0.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+    process.send("draft\t");
+    process.expect("draft");
     fs::write(fixture.0.root.join("release"), "go").unwrap();
     let (stream, body) = server.request();
     assert!(fixture.0.root.join("completed").exists());
-    assert!(!fixture.0.root.join("stale").exists());
-    assert_user_text(&body, "change direction\n");
-    assert!(body.to_string().contains("superseded by user steering"));
+    assert!(fixture.0.root.join("next").exists());
+    assert_user_text(&body, "first\n");
+    done(stream);
+    process.expect("> draft");
+    process.send("\n");
+    let (stream, body) = server.request();
+    assert_user_text(&body, "draft\n");
     done(stream);
     process.expect("> ");
     process.quit();
@@ -671,8 +676,7 @@ fn escape_preserves_queue_and_draft_without_automatic_drain() {
     process.expect("> ");
     process.send("first\n");
     let (mut stream, _) = server.request();
-    // Unconsumed steering must also remain paused after Esc.
-    process.send("first pending\nsecond pending\tdraft ac\x1b[Db");
+    process.send("first pending\nsecond pending\ndraft ac\x1b[Db");
     process.expect("draft abc");
     process.send("\x1b");
     process.expect("pending input preserved");
@@ -686,7 +690,7 @@ fn escape_preserves_queue_and_draft_without_automatic_drain() {
     done(stream);
     process.expect("Paused");
     assert!(matches!(server.0.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
-    process.send("\x1b[A\t");
+    process.send("\x1b[A\n");
     let (stream, body) = server.request();
     assert_user_text(&body, "second pending\n");
     done(stream);
