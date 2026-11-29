@@ -181,7 +181,14 @@ impl Store {
             let title = data["request"]["messages"]
                 .as_array()
                 .and_then(|messages| messages.iter().find(|m| m["role"] == "user"))
-                .and_then(|m| m["content"][0]["text"].as_str())
+                .and_then(|m| {
+                    let first = &m["content"][0];
+                    if first["type"] == "image" {
+                        Some("[Image]")
+                    } else {
+                        first["text"].as_str()
+                    }
+                })
                 .unwrap_or("(empty)");
             sessions.push(Summary {
                 id: path.file_stem().unwrap().to_string_lossy().into_owned(),
@@ -321,6 +328,28 @@ mod tests {
         assert_eq!(serde_json::to_value(&loaded.request).unwrap(), expected);
         assert_eq!(Store::list(&root, &f.0.root).unwrap().len(), 1);
         assert!(Store::list(&root, &root).unwrap().is_empty());
+    }
+
+    #[test]
+    fn image_only_session_keeps_data_without_showing_it_in_previews() {
+        let f = Fixture::new();
+        let root = root(&f);
+        let mut req = request();
+        let mut message = text("user", String::new());
+        message.content =
+            vec![json!({"type":"image","mime_type":"image/png","data":"c2NyZWVuc2hvdA=="})];
+        let serialized = serde_json::to_value(&message).unwrap();
+        assert_eq!(
+            history::visible_text(&serialized),
+            Some(("user", "[Image]".into()))
+        );
+        req.messages = vec![message];
+        let store = Store::create(&root, &f.0.root, Provider::Openai, &req).unwrap();
+        let id = store.id.clone();
+        drop(store);
+        let (loaded, _) = Store::load(&root, &f.0.root, &id).unwrap();
+        assert_eq!(loaded.request.messages[0].content, req.messages[0].content);
+        assert_eq!(Store::list(&root, &f.0.root).unwrap()[0].title, "[Image]");
     }
 
     #[test]

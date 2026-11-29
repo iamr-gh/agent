@@ -66,6 +66,9 @@ pub(crate) fn run() -> Result<()> {
                 println!(
                     "/retry retries the failed model request in the current interactive session."
                 );
+                println!(
+                    "Interactive chat: Ctrl-V attaches a clipboard screenshot; Ctrl-G removes the last image. Use your normal terminal shortcut to paste text."
+                );
                 println!("ag --tui opens the read-only session cockpit (Inbox, Themes, History).");
                 return Ok(());
             }
@@ -192,10 +195,15 @@ fn chat_session(
                 }
                 Err(e) => return Err(e),
             };
-            if input.is_empty() {
+            if input.eof() {
                 break;
             }
-            match input.trim() {
+            // A draft with images is always a model message, never a local command.
+            match if input.images.is_empty() {
+                input.text.trim()
+            } else {
+                "[attachment]"
+            } {
                 "/compact" => {
                     let busy = typing.busy()?;
                     let before = session.request.messages.len();
@@ -352,17 +360,17 @@ fn chat_session(
                     continue;
                 }
                 "" => continue,
-                _ => Some(input),
+                _ => Some(input.into_message()),
             }
         } else {
-            Some(prompt.join(" "))
+            Some(text("user", prompt.join(" ")))
         };
         retry_pending = false;
         let mut skip_compaction = input.is_none();
         let mut compact =
             compaction::automatic(session.store.as_ref(), compact_threshold, compaction_notice);
         if let Some(input) = input {
-            session.request.messages.push(text("user", input));
+            session.request.messages.push(input);
         }
         session.save(true)?;
         let store = &session.store;

@@ -1,6 +1,9 @@
 //! Visible pending messages for the terminal frontend.
 //! Only this reader owns input during a turn; approvals temporarily suspend it.
-use super::{input, styles_enabled};
+use super::{
+    image::{Attachments, Prompt},
+    input, styles_enabled,
+};
 use crate::{INTERRUPTED, Result};
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -20,11 +23,12 @@ thread_local! {
 pub(super) struct Typing {
     draft: input::Draft,
     history: Vec<String>,
-    pending: VecDeque<String>,
+    attachments: Attachments,
+    pending: VecDeque<Prompt>,
     delivered: VecDeque<String>,
     selected: Option<usize>,
     held: bool,
-    ready: Option<String>,
+    ready: Option<Prompt>,
 }
 
 impl Typing {
@@ -43,8 +47,8 @@ impl Typing {
     fn send_selected(&mut self) {
         if let Some(index) = self.selected.take() {
             let message = self.pending.remove(index).unwrap();
-            self.ready = Some(message.clone());
-            self.delivered(message);
+            self.delivered(message.preview());
+            self.ready = Some(message);
             self.held &= !self.pending.is_empty();
         }
     }
@@ -53,13 +57,14 @@ impl Typing {
         input::remember(&mut self.history, &line);
         self.draft.history_end(&self.history);
         self.selected = None;
+        let prompt = self.attachments.submit(line);
         if !working {
-            if !line.trim().is_empty() || line.is_empty() {
+            if prompt.has_content() || prompt.eof() {
                 self.held &= !self.pending.is_empty();
             }
-            self.ready = Some(line);
-        } else if !line.trim().is_empty() || line.is_empty() {
-            self.pending.push_back(line);
+            self.ready = Some(prompt);
+        } else if prompt.has_content() || prompt.eof() {
+            self.pending.push_back(prompt);
         }
     }
 
@@ -77,9 +82,13 @@ impl Typing {
                 b'e' => {
                     let index = self.selected.take().unwrap();
                     let message = self.pending.remove(index).unwrap();
-                    for byte in message.trim_end_matches('\n').bytes() {
-                        self.draft.key(byte, &self.history);
-                    }
+                    self.attachments.images = message.images;
+                    self.draft.editor.line = message
+                        .text
+                        .strip_suffix('\n')
+                        .unwrap_or(&message.text)
+                        .to_owned();
+                    self.draft.editor.cursor = self.draft.editor.line.len();
                 }
                 _ => {
                     self.selected = None;
@@ -88,13 +97,22 @@ impl Typing {
             }
             return;
         }
+        if self
+            .attachments
+            .key(byte, self.draft.editor.line.is_empty())
+        {
+            return;
+        }
         if let Some(line) = self.draft.key(byte, &self.history) {
             self.submit(line, working);
         }
     }
 
     fn sequence(&mut self, sequence: &[u8]) {
-        if self.draft.editor.line.is_empty() && !self.pending.is_empty() {
+        if self.draft.editor.line.is_empty()
+            && self.attachments.images.is_empty()
+            && !self.pending.is_empty()
+        {
             match sequence {
                 b"[A" | b"OA" => {
                     self.selected = Some(
@@ -123,11 +141,12 @@ impl Typing {
         }
     }
 
-    pub(super) fn read_line(&mut self) -> Result<String> {
+    pub(super) fn read_line(&mut self) -> Result<Prompt> {
         if !self.held {
             if let Some(message) = self.pending.pop_front() {
-                Self::echo(&message)?;
-                self.delivered(message.clone());
+                let preview = message.preview();
+                Self::echo(&preview)?;
+                self.delivered(preview);
                 return Ok(message);
             }
         }
@@ -139,7 +158,7 @@ impl Typing {
                     busy.finish(self)?;
                     crate::check_interrupt()?;
                     let line = ready.unwrap();
-                    Self::echo(&line)?;
+                    Self::echo(&line.preview())?;
                     return Ok(line);
                 }
                 if busy.screen.lock().unwrap().error.is_some() {
@@ -149,11 +168,12 @@ impl Typing {
                 thread::sleep(Duration::from_millis(16));
             }
         }
-        let result = input::read_line_with_draft("> ", &mut self.history, &mut self.draft);
+        let result = input::read_chat(&mut self.history, &mut self.draft, &mut self.attachments);
         if result.is_err() {
             self.draft = input::Draft::default();
+            self.attachments = Attachments::default();
             self.pending.clear();
-        } else if result.as_ref().is_ok_and(|line| !line.trim().is_empty()) {
+        } else if result.as_ref().is_ok_and(Prompt::has_content) {
             self.held = false;
         }
         result
@@ -254,6 +274,7 @@ impl Busy {
         *typing = std::mem::take(&mut screen.typing);
         if INTERRUPTED.load(Ordering::Relaxed) && !screen.escaped {
             typing.draft = input::Draft::default();
+            typing.attachments = Attachments::default();
             typing.pending.clear();
             typing.selected = None;
             typing.held = false;
@@ -355,8 +376,15 @@ impl Screen {
         }
         let mut dirty = false;
         for _ in 0..4096 {
-            let Some(byte) = self.terminal.try_read_byte()? else {
-                break;
+            let byte = match self.terminal.try_read_byte()? {
+                input::ReadKey::Byte(byte) => byte,
+                input::ReadKey::Pending => break,
+                input::ReadKey::Eof => {
+                    self.typing.attachments = Attachments::default();
+                    self.typing.submit(String::new(), self.working);
+                    self.accepting = false;
+                    return Ok(true);
+                }
             };
             dirty = true;
             if !self.escape.is_empty() {
@@ -376,7 +404,7 @@ impl Screen {
             } else {
                 self.typing.key(byte, self.working);
                 if self.typing.ready.is_some()
-                    || self.typing.pending.back().is_some_and(String::is_empty)
+                    || self.typing.pending.back().is_some_and(Prompt::eof)
                 {
                     self.accepting = false;
                 }
@@ -449,10 +477,14 @@ impl Screen {
             }
         }
         let editor_top = top + list_slots + footer_rows;
-        let text = format!("> {}", self.typing.draft.editor.line);
+        let prefix = self.typing.attachments.prefix();
+        let text = format!("> {prefix}{}", self.typing.draft.editor.line);
         let rows = input::wrapped_rows(&text, width);
-        let (cursor_row, column) =
-            input::wrapped_cursor(&text, 2 + self.typing.draft.editor.cursor, width);
+        let (cursor_row, column) = input::wrapped_cursor(
+            &text,
+            2 + prefix.len() + self.typing.draft.editor.cursor,
+            width,
+        );
         let start = cursor_row.saturating_sub(editor_slots - 1);
         let end = rows.len().min(start + editor_slots);
         for (index, row) in rows[start..end].iter().enumerate() {
@@ -497,7 +529,7 @@ impl Typing {
             if selected {
                 selected_row = Some(rows.len());
             }
-            let safe = super::display(message.trim_end()).replace(['\n', '\t'], " ");
+            let safe = super::display(message.preview().trim_end()).replace(['\n', '\t'], " ");
             let text = format!("{} Queued: {safe}", if selected { "▶" } else { "·" });
             let wrapped = input::wrapped_rows(&text, width);
             let limit = if selected { slots } else { 2.min(slots) };
@@ -587,6 +619,14 @@ mod tests {
         }
     }
 
+    fn queued_text(typing: &Typing) -> Vec<&str> {
+        typing
+            .pending
+            .iter()
+            .map(|prompt| prompt.text.as_str())
+            .collect()
+    }
+
     #[test]
     fn tab_leaves_draft_and_pending_selection_unchanged() {
         for working in [true, false] {
@@ -595,13 +635,13 @@ mod tests {
             typing.sequence(b"[A");
             typing.key(b'\t', working);
             assert_eq!(typing.selected, Some(1));
-            assert_eq!(typing.pending, ["first\n", "second\n"]);
+            assert_eq!(queued_text(&typing), ["first\n", "second\n"]);
             assert!(typing.ready.is_none());
             assert!(typing.delivered.is_empty());
 
             type_text(&mut typing, "third\t", working);
             assert_eq!(typing.draft.editor.line, "third");
-            assert_eq!(typing.pending, ["first\n", "second\n"]);
+            assert_eq!(queued_text(&typing), ["first\n", "second\n"]);
             assert!(typing.ready.is_none());
         }
     }
@@ -610,7 +650,7 @@ mod tests {
     fn paused_selection_edits_removes_or_explicitly_sends() {
         let mut typing = Typing::default();
         type_text(&mut typing, "first\nsecond\n/quit\n", true);
-        assert_eq!(typing.pending[2], "/quit\n");
+        assert_eq!(typing.pending[2].text, "/quit\n");
         typing.held = true;
         typing.sequence(b"[A");
         typing.sequence(b"[3~");
@@ -619,11 +659,45 @@ mod tests {
         typing.key(b'e', false);
         assert_eq!(typing.draft.editor.line, "second");
         type_text(&mut typing, " edited\n", false);
-        assert_eq!(typing.ready.take().unwrap(), "second edited\n");
+        assert_eq!(typing.ready.take().unwrap().text, "second edited\n");
         assert!(typing.held);
         typing.sequence(b"[A");
         typing.key(b'\n', false);
-        assert_eq!(typing.ready.unwrap(), "first\n");
+        assert_eq!(typing.ready.unwrap().text, "first\n");
+        assert!(typing.pending.is_empty());
+    }
+
+    #[test]
+    fn image_only_follow_ups_can_be_edited_sent_and_deleted() {
+        use super::super::image::Image;
+        let mut typing = Typing::default();
+        typing
+            .attachments
+            .images
+            .push(Image::new(b"\x89PNG\r\n\x1a\n").unwrap());
+        typing.key(4, true);
+        assert!(typing.pending.is_empty());
+        typing.key(b'\n', true);
+        assert!(typing.pending[0].has_content());
+        assert_eq!(typing.pending[0].preview().trim(), "[Image]");
+        typing.sequence(b"[A");
+        typing.key(b'e', true);
+        assert!(typing.pending.is_empty());
+        type_text(&mut typing, "Describe this\n", true);
+        typing.sequence(b"[A");
+        typing.key(b'\n', false);
+        let sent = typing.ready.take().unwrap().into_message();
+        assert_eq!(sent.content[0]["text"], "Describe this\n");
+        assert_eq!(sent.content[1]["data"], "iVBORw0KGgo=");
+        assert_eq!(typing.delivered.back().unwrap(), "[Image] Describe this\n");
+
+        typing
+            .attachments
+            .images
+            .push(Image::new(b"\xff\xd8\xff").unwrap());
+        typing.key(b'\n', true);
+        typing.sequence(b"[A");
+        typing.sequence(b"[3~");
         assert!(typing.pending.is_empty());
     }
 

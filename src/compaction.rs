@@ -40,7 +40,9 @@ fn user_prompt(message: &Message) -> bool {
     message.role == "user"
         && !result_message(message)
         && message.content.iter().any(|b| {
-            b["type"] == "text" && b["text"].as_str().is_some_and(|s| !s.starts_with(MARKER))
+            b["type"] == "image"
+                || (b["type"] == "text"
+                    && b["text"].as_str().is_some_and(|s| !s.starts_with(MARKER)))
         })
 }
 
@@ -59,12 +61,24 @@ fn plan(request: &Request) -> Option<(usize, Option<usize>, String)> {
     let mut source = String::new();
     let mut cut = 0;
     let mut bytes_at_cut = 0;
+    let image_label = serde_json::json!({"type":"text","text":"[Image omitted]"});
     for i in 0..messages.len().saturating_sub(KEEP) {
         let message = &messages[i];
+        let content: Vec<_> = message
+            .content
+            .iter()
+            .map(|block| {
+                if block["type"] == "image" {
+                    &image_label
+                } else {
+                    block
+                }
+            })
+            .collect();
         let line = format!(
             "{}: {}\n",
             message.role,
-            serde_json::to_string(&message.content).ok()?
+            serde_json::to_string(&content).ok()?
         );
         if source.len() + line.len() > MAX_SOURCE {
             break;
@@ -280,6 +294,31 @@ mod tests {
         assert_eq!(json!(candidate.messages[2..]), json!(req.messages[cut..]));
         assert_eq!(candidate.tools, req.tools);
         assert!(size(&candidate) < size(&req));
+    }
+
+    #[test]
+    fn omits_old_image_data_from_summary_and_retains_latest_image_only_prompt() {
+        let mut req = history();
+        let image_only = |data: String| Message {
+            role: "user".into(),
+            replay: None,
+            content: vec![json!({"type":"image","mime_type":"image/png","data":data})],
+        };
+        req.messages
+            .insert(0, image_only("old-image-data".repeat(MAX_SOURCE)));
+        req.messages[3] = image_only("latest-image-data".into());
+        let plan = plan(&req).unwrap();
+        assert_eq!(plan.1, Some(3));
+        assert!(plan.2.contains("[Image omitted]"));
+        assert!(!plan.2.contains("image-data"));
+        let candidate = prepare(&req, plan, |_| {
+            Ok(response(
+                vec![json!({"type":"text","text":"Earlier work summarized."})],
+                "stop",
+            ))
+        })
+        .unwrap();
+        assert_eq!(candidate.messages[1].content, req.messages[3].content);
     }
 
     #[test]

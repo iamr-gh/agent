@@ -23,6 +23,23 @@ Destination directories must be writable. Keep `~/.local/bin` on PATH; the scrip
 checks that `ag` resolves to this build. Restart running agent processes after
 rebuilding. The symlinks depend on this checkout staying in the same location.
 
+## Paste a screenshot in chat
+
+Copy a screenshot to your clipboard, then press **Ctrl+V** in the interactive
+`ag` chat. An `[Image]` label appears in the draft. Press **Enter** to send it,
+with or without accompanying text. **Ctrl+G** removes the last attachment.
+You can also attach images to queued follow-ups while `ag` is working.
+
+Use your terminal's normal paste shortcut (often Ctrl+Shift+V or Cmd+V) for
+text. On Linux, image paste needs `wl-paste` (from `wl-clipboard`) on Wayland or
+`xclip` on X11. On macOS, it uses the system pasteboard. Clipboard access is
+local to the machine running `ag`; it doesn't forward screenshots over SSH.
+
+Drafts accept up to four PNG or JPEG images totaling 2 MiB. Use a model that
+accepts images. A draft with attachments goes to the model even if the text
+looks like a slash command. Sent images are included in saved sessions and
+count toward the context limit.
+
 ## Sign in to Codex
 
 Run `ag login` to sign in with ChatGPT in your browser. If a browser does not

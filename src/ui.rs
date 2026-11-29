@@ -1,6 +1,7 @@
 //! Terminal frontend. Escaping, styling, prompts and input stay out of the engine.
 mod cli;
 mod cockpit;
+mod image;
 mod input;
 mod live;
 mod picker;
@@ -148,11 +149,16 @@ fn render_history(messages: &[llm_api::Message], color: bool, verbose: bool) -> 
                         "delta": block["text"],
                     })));
                 }
-                Some("text") => {
+                Some("text" | "image") => {
+                    let text = if block["type"] == "image" {
+                        "[Image]"
+                    } else {
+                        block["text"].as_str().unwrap_or("")
+                    };
                     output.push_str(&stream.finish());
                     output.push('\n');
                     output.push_str(&styled(
-                        &format!("> {}", display(block["text"].as_str().unwrap_or(""))),
+                        &format!("> {}", display(text)),
                         Style::Input,
                         color,
                     ));

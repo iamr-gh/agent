@@ -21,29 +21,38 @@ impl Drop for Terminal {
         }
     }
 }
+pub(super) enum ReadKey {
+    Byte(u8),
+    Eof,
+    Pending,
+}
+
 impl Terminal {
     /// Wait briefly for a byte, allowing callers to check cancellation and resize.
     pub(super) fn read_byte(&self) -> io::Result<Option<u8>> {
-        let fd = self.input.as_raw_fd();
-        if !wait_for_input(fd)? {
+        if !wait_for_input(self.input.as_raw_fd())? {
             return Ok(None);
         }
-        self.try_read_byte()
+        Ok(match self.try_read_byte()? {
+            ReadKey::Byte(byte) => Some(byte),
+            ReadKey::Eof => Some(4),
+            ReadKey::Pending => None,
+        })
     }
 
-    pub(super) fn try_read_byte(&self) -> io::Result<Option<u8>> {
+    pub(super) fn try_read_byte(&self) -> io::Result<ReadKey> {
         let mut byte = 0;
         // SAFETY: read borrows an owned nonblocking descriptor and a one-byte buffer.
         match unsafe { libc::read(self.input.as_raw_fd(), (&mut byte as *mut u8).cast(), 1) } {
-            0 => Ok(Some(4)), // Treat terminal EOF like Ctrl-D.
-            1 => Ok(Some(byte)),
+            0 => Ok(ReadKey::Eof),
+            1 => Ok(ReadKey::Byte(byte)),
             _ => {
                 let error = io::Error::last_os_error();
                 if matches!(
                     error.kind(),
                     io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
                 ) {
-                    Ok(None)
+                    Ok(ReadKey::Pending)
                 } else {
                     Err(error)
                 }
@@ -389,7 +398,9 @@ pub fn read_line(prompt: &str) -> Result<String> {
 }
 
 pub(super) fn read_line_with_history(prompt: &str, history: &mut Vec<String>) -> Result<String> {
-    read_line_with_draft(prompt, history, &mut Draft::default())
+    let result = edit_line(prompt, history, &mut Draft::default(), None)?;
+    remember(history, &result);
+    Ok(result)
 }
 
 pub(super) fn remember(history: &mut Vec<String>, result: &str) {
@@ -399,17 +410,22 @@ pub(super) fn remember(history: &mut Vec<String>, result: &str) {
     }
 }
 
-pub(super) fn read_line_with_draft(
-    prompt: &str,
+pub(super) fn read_chat(
     history: &mut Vec<String>,
     draft: &mut Draft,
-) -> Result<String> {
-    let result = edit_line(prompt, history, draft)?;
+    attachments: &mut super::image::Attachments,
+) -> Result<super::image::Prompt> {
+    let result = edit_line("> ", history, draft, Some(attachments))?;
     remember(history, &result);
-    Ok(result)
+    Ok(attachments.submit(result))
 }
 
-fn edit_line(prompt: &str, history: &[String], draft: &mut Draft) -> Result<String> {
+fn edit_line(
+    prompt: &str,
+    history: &[String],
+    draft: &mut Draft,
+    mut attachments: Option<&mut super::image::Attachments>,
+) -> Result<String> {
     check_interrupt()?;
     let restore = Terminal::enter()?;
     let input_fd = restore.input.as_raw_fd();
@@ -426,11 +442,14 @@ fn edit_line(prompt: &str, history: &[String], draft: &mut Draft) -> Result<Stri
         // Coalesce bursts (paste/key repeat) instead of flooding the terminal.
         if size != last_size || (dirty && painted.elapsed() >= std::time::Duration::from_millis(16))
         {
-            let text = format!("{prompt}{}", draft.editor.line);
+            let prefix = attachments
+                .as_deref()
+                .map_or_else(String::new, |a| a.prefix());
+            let text = format!("{prompt}{prefix}{}", draft.editor.line);
             redraw_cursor(
                 &mut out,
                 &text,
-                prompt.len() + draft.editor.cursor,
+                prompt.len() + prefix.len() + draft.editor.cursor,
                 size,
                 &mut painted_rows,
                 styled,
@@ -459,15 +478,26 @@ fn edit_line(prompt: &str, history: &[String], draft: &mut Draft) -> Result<Stri
             return Err(e.into());
         }
         if n == 0 {
+            if let Some(attachments) = attachments.as_deref_mut() {
+                *attachments = Default::default();
+            }
             return Ok(String::new());
         }
         check_interrupt()?;
-        if let Some(line) = draft.key(byte, history) {
-            clear_draft(&mut out, size.1, painted_rows)?;
-            // The viewport can hide part of a long draft. Commit the full line
-            // to the transcript and let the terminal wrap it normally.
-            echo_line(&mut out, prompt, &line, styled)?;
-            return Ok(line);
+        let handled = draft.escape.is_empty()
+            && attachments
+                .as_deref_mut()
+                .is_some_and(|a| a.key(byte, draft.editor.line.is_empty()));
+        if !handled {
+            if let Some(line) = draft.key(byte, history) {
+                clear_draft(&mut out, size.1, painted_rows)?;
+                // Commit the full line and attachment labels, not clipboard data.
+                let preview = attachments
+                    .as_deref()
+                    .map_or_else(|| line.clone(), |a| a.preview(&line));
+                echo_line(&mut out, prompt, &preview, styled)?;
+                return Ok(line);
+            }
         }
         dirty = true;
     }

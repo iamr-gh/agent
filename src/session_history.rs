@@ -72,8 +72,11 @@ pub(crate) fn visible_text(message: &Value) -> Option<(&str, String)> {
     let text = message["content"]
         .as_array()?
         .iter()
-        .filter(|block| block["type"] == "text")
-        .filter_map(|block| block["text"].as_str())
+        .filter_map(|block| match block["type"].as_str() {
+            Some("text") => block["text"].as_str(),
+            Some("image") => Some("[Image]"),
+            _ => None,
+        })
         .collect::<Vec<_>>()
         .join("\n");
     (!text.is_empty()).then_some((role, text))
