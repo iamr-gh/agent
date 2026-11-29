@@ -20,6 +20,7 @@ BINARY = WORKSPACE / "target/release/ag"
 CONFIG = Path.home() / ".config/agent/discord.env"
 STATE = Path.home() / ".agent/discord"
 RELOAD_NOTICE = "The bot is reloading after queued work finishes. This prompt was not queued; resend once it reconnects."
+MESSAGE_LIMIT = 2000
 
 
 def read_token(path=CONFIG):
@@ -45,7 +46,7 @@ def prompt_preview(prompt, limit):
 
 
 def answer_chunks(text):
-    limit = 2000
+    limit = MESSAGE_LIMIT
     start = 0
     while start < len(text):
         # Count UTF-16 units conservatively without cutting a supplementary character in half.
@@ -207,10 +208,19 @@ class AgentBot(discord.Client):
         message = await interaction.original_response()
         title = prompt_preview(prompt, 60)
         thread = await message.create_thread(name=f"Agent: {title}" if title else "Agent session", auto_archive_duration=1440)
+        request = f"**Request:**\n{prompt}"
+        options = {"allowed_mentions": discord.AllowedMentions.none(), "suppress_embeds": True}
+        if len(request.encode("utf-16-le")) <= 2 * MESSAGE_LIMIT:
+            opener = await thread.send(request, **options)
+        else:
+            opener = await thread.send(
+                "**Request:** Full prompt attached.",
+                file=discord.File(io.BytesIO(prompt.encode("utf-8")), filename="prompt.txt"), **options,
+            )
         self.db.execute("INSERT INTO sessions (thread, session, auto_approve, max_turns, workspace) VALUES (?, NULL, ?, ?, ?)",
                         (thread.id, int(auto_approve), max_turns, str(root)))
         self.db.commit()
-        await self.enqueue(thread, prompt, message)
+        await self.enqueue(thread, prompt, opener)
 
     @app_commands.describe(auto_approve="Allow shell and file changes without buttons (full local privileges)",
                            max_turns="Maximum model calls per prompt (1–100); resets on each reply")
@@ -289,7 +299,6 @@ class AgentBot(discord.Client):
             if message is not None:
                 with suppress(discord.HTTPException, OSError):
                     await asyncio.wait_for(message.add_reaction("⏳"), timeout=3)
-            # The slash-command opener lives in the parent channel, not in this thread.
             reference = (message.to_reference(fail_if_not_exists=False)
                          if message is not None and message.channel.id == thread.id else None)
             return await self.execute(thread, prompt, reference=reference)

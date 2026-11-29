@@ -108,7 +108,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(parameters["max_turns"].min_value, 1)
         self.assertEqual(parameters["max_turns"].max_value, 100)
 
-    async def test_start_announces_policy_once_in_thread_parent(self):
+    async def test_start_posts_full_prompt_in_thread_before_enqueueing(self):
         interaction = self.interaction()
         interaction.id = 5678
         self.thread.id = 4321  # The new thread has no saved session yet.
@@ -116,7 +116,12 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         interaction.original_response = AsyncMock(return_value=parent)
         interaction.channel = SimpleNamespace()
         prompt = "Fix **links**\n" + "x" * 300
-        with patch.object(bot.discord, "TextChannel", SimpleNamespace), patch.object(self.client, "enqueue", AsyncMock()) as enqueue:
+
+        async def enqueue_after_prompt(thread, text, message):
+            thread.send.assert_awaited_once()
+
+        with patch.object(bot.discord, "TextChannel", SimpleNamespace), \
+                patch.object(self.client, "enqueue", side_effect=enqueue_after_prompt) as enqueue:
             await self.client.start_session(interaction, prompt, max_turns=7)
         parent.create_thread.assert_awaited_once_with(
             name="Agent: Fix **links** " + "x" * 45 + "…", auto_archive_duration=1440)
@@ -127,8 +132,29 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(r"**Request:** Fix \*\*links\*\*", notice)
         self.assertTrue(notice.splitlines()[0].endswith("…"))
         self.assertFalse(interaction.response.send_message.await_args.kwargs["allowed_mentions"].everyone)
-        enqueue.assert_awaited_once_with(self.thread, prompt, parent)
-        self.thread.send.assert_not_awaited()
+        enqueue.assert_awaited_once_with(self.thread, prompt, self.thread.send.return_value)
+        self.assertEqual(self.thread.send.await_args.args, (f"**Request:**\n{prompt}",))
+        options = self.thread.send.await_args.kwargs
+        self.assertEqual(options["allowed_mentions"].to_dict(), {"parse": []})
+        self.assertTrue(options["suppress_embeds"])
+
+    async def test_oversize_opening_prompt_is_attached_in_full(self):
+        interaction = self.interaction()
+        self.thread.id = 4321
+        parent = SimpleNamespace(create_thread=AsyncMock(return_value=self.thread))
+        interaction.original_response = AsyncMock(return_value=parent)
+        prompt = "😀" * 1000 + "\n\n@everyone\n"
+        with patch.object(self.client, "enqueue", AsyncMock()) as enqueue:
+            await self.client.open_session(interaction, prompt, True, 7, bot.WORKSPACE)
+        self.thread.send.assert_awaited_once()
+        self.assertEqual(self.thread.send.await_args.args, ("**Request:** Full prompt attached.",))
+        attachment = self.thread.send.await_args.kwargs["file"]
+        try:
+            self.assertEqual(attachment.filename, "prompt.txt")
+            self.assertEqual(attachment.fp.read().decode("utf-8"), prompt)
+        finally:
+            attachment.close()
+        enqueue.assert_awaited_once_with(self.thread, prompt, self.thread.send.return_value)
 
     async def test_owner_can_change_persistent_thread_policy(self):
         await self.client.settings(self.interaction(), True, 7)
@@ -236,7 +262,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         opener.id = 5678
         opener.channel = SimpleNamespace()
         parent = SimpleNamespace()
-        new_thread = SimpleNamespace(id=4321)
+        new_thread = SimpleNamespace(id=4321, send=AsyncMock())
 
         async def create_thread(**kwargs):
             opening.set()
@@ -259,7 +285,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 release.set()
                 await asyncio.wait_for(asyncio.gather(start, reload), 2)
-            run.assert_awaited_once_with(new_thread, "accepted", parent)
+            run.assert_awaited_once_with(new_thread, "accepted", new_thread.send.return_value)
             close.assert_awaited_once()
 
     async def test_reload_requires_owner_in_server(self):
