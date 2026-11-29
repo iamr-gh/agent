@@ -51,6 +51,9 @@ pub(crate) fn run() -> Result<()> {
             }
             "--help" | "-h" => {
                 println!(
+                    "ag login signs in to Codex in your browser; --device-auth uses a one-time code."
+                );
+                println!(
                     "/compact summarizes older conversation. Automatic compaction defaults to 128 KiB of message content; set AGENT_COMPACT_KIB=0 to disable it."
                 );
                 println!(

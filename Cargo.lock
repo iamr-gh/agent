@@ -6,8 +6,12 @@ version = 4
 name = "agent"
 version = "0.1.0"
 dependencies = [
+ "base64",
+ "httparse",
  "libc",
  "llm-api",
+ "percent-encoding",
+ "ring",
  "serde_json",
  "termimad",
  "unicode-segmentation",

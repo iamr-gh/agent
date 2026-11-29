@@ -10,6 +10,10 @@ name = "ag"
 path = "src/main.rs"
 
 [dependencies]
+base64 = "0.23.1"
+httparse = "1.10.1"
+percent-encoding = "2.3.2"
+ring = "0.17.14"
 llm-api = { path = "../llm-api" }
 serde_json = "1"
 ureq = { version = "3.5.1", default-features = false, features = ["rustls"] }

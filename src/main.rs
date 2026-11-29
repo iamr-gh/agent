@@ -25,13 +25,21 @@ fn install_interrupt_handler() {
 }
 fn main() {
     install_interrupt_handler();
-    let result = if matches!(
-        std::env::args().nth(1).as_deref(),
-        Some("--worker" | "--discord-worker")
-    ) {
-        worker::run()
-    } else {
-        ui::run()
+    let mut args = std::env::args_os().skip(1);
+    let result = match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some("--worker" | "--discord-worker") => worker::run(),
+        Some("login" | "--login") => match args.next().as_deref() {
+            None => auth::login(false),
+            Some(arg) if arg == "--device-auth" && args.next().is_none() => auth::login(true),
+            Some(arg) if matches!(arg.to_str(), Some("-h" | "--help")) && args.next().is_none() => {
+                println!(
+                    "Usage: ag login [--device-auth]\nSign in to Codex in your browser. Use --device-auth for a one-time code instead."
+                );
+                Ok(())
+            }
+            _ => Err("usage: ag login [--device-auth]".into()),
+        },
+        _ => ui::run(),
     };
     if let Err(error) = result {
         eprintln!("ag: {}", ui::display(&error.to_string()));

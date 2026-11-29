@@ -54,10 +54,9 @@ A new session's system instructions combine the built-in prompt, workspace path,
 Supported provider modes are OpenAI, Anthropic, OpenRouter, and Codex. API-key modes use their corresponding environment variables. Codex credential discovery checks, in order:
 
 1. Both `CODEX_ACCESS_TOKEN` and `CODEX_ACCOUNT_ID`, if supplied.
-2. The agent-owned `codex-auth.json` profile under `AGENT_HOME` (default `~/.agent`).
-3. A read-only compatibility login at `$FX_HOME/chatgpt-auth.json` (default `~/.fx/chatgpt-auth.json`) when the agent-owned profile is absent.
+2. The agent-owned `codex-auth.json` profile under `AGENT_HOME` (default `~/.agent`). `ag` does not read fx credentials.
 
-Profiles must be private, user-owned regular files, not symlinks, and no larger than 1 MiB. The version-1 profile contains `access_token`, `account_id`, and `expires_at_ms`; tokens expiring in less than a minute are rejected. The application does not perform OAuth login or token refresh, and never writes these profiles.
+`ag login` signs in to ChatGPT using the upstream Codex browser OAuth flow, with PKCE, state validation, and a loopback-only callback on port 1455 or 1457. `ag login --device-auth` uses a device code instead. The profile is a private, user-owned regular file, not a symlink, and at most 1 MiB. The version-1 profile contains `access_token`, `account_id`, `expires_at_ms`, and (for OAuth logins) `refresh_token`. When opening a Codex connection, `ag` refreshes tokens that have expired or will expire within a minute. An interprocess lock serializes refresh and login updates, and rotated credentials are saved atomically. Existing version-1 profiles without a refresh token work until expiry; renew them using `ag login`.
 
 ## Codex subscription usage
 
