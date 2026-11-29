@@ -1,5 +1,6 @@
 //! Terminal frontend. Escaping, styling, prompts and input stay out of the engine.
 mod cli;
+mod cockpit;
 mod input;
 mod live;
 mod picker;

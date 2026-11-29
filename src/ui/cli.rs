@@ -36,6 +36,7 @@ pub(crate) fn run() -> Result<()> {
                 println!("{}", skills::catalog(&skills::discover(&workspace)));
                 return Ok(());
             }
+            "--tui" => return super::cockpit::run(),
             "--resume" => resume = Some(args.next().ok_or("--resume needs a session ID")?),
             "--verbose" => verbose = true,
             "--yes" => yes = true,
@@ -65,6 +66,7 @@ pub(crate) fn run() -> Result<()> {
                 println!(
                     "/retry retries the failed model request in the current interactive session."
                 );
+                println!("ag --tui opens the read-only session cockpit (Inbox, Themes, History).");
                 return Ok(());
             }
             "--" => {

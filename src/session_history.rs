@@ -24,22 +24,8 @@ pub(crate) fn schemas() -> [Value; 2] {
 // while its writer holds the session lock or renames a newer version over it.
 fn messages(store: &Store, id: &str) -> Result<Option<Vec<Value>>> {
     let path = store.root.join(format!("{id}.json"));
-    private(&path, false)?;
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    let metadata = file.metadata()?;
-    private_metadata(&metadata, false)?;
-    if metadata.len() > MAX_SNAPSHOT {
-        return Err("snapshot too large for history lookup".into());
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_SNAPSHOT + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_SNAPSHOT {
-        return Err("snapshot too large for history lookup".into());
-    }
-    let mut data: Value = serde_json::from_slice(&bytes)?;
+    let (file, _) = open_private(&path)?;
+    let mut data = read_json(file, MAX_SNAPSHOT)?;
     if data["workspace"] != json!(store.workspace) {
         return Ok(None);
     }
@@ -56,7 +42,29 @@ fn messages(store: &Store, id: &str) -> Result<Option<Vec<Value>>> {
     }
 }
 
-fn visible_text(message: &Value) -> Option<(&str, String)> {
+pub(crate) fn open_private(path: &std::path::Path) -> Result<(fs::File, fs::Metadata)> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    private_metadata(&metadata, false)?;
+    Ok((file, metadata))
+}
+
+pub(crate) fn read_json(file: fs::File, limit: u64) -> Result<Value> {
+    if file.metadata()?.len() > limit {
+        return Err("JSON file exceeds size limit".into());
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err("JSON file exceeds size limit".into());
+    }
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+pub(crate) fn visible_text(message: &Value) -> Option<(&str, String)> {
     let role = message["role"].as_str()?;
     if !matches!(role, "user" | "assistant") {
         return None;

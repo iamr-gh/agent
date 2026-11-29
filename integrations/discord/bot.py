@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import sqlite3
 import sys
+import tempfile
 
 from runner import Busy, Runs, worker
 
@@ -109,6 +110,8 @@ class AgentBot(discord.Client):
         self.opening = set()
         self.reloading = False
         self.restart_requested = False
+        self.cockpit_connected = False
+        self.cockpit_task = None
         STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.db = sqlite3.connect(STATE / "state.sqlite3")
         self.db.execute("CREATE TABLE IF NOT EXISTS sessions (thread INTEGER PRIMARY KEY, session TEXT)")
@@ -128,10 +131,56 @@ class AgentBot(discord.Client):
         self.tree.command(name="agent_status", description="Show this session's run status and workspace")(self.status)
         self.tree.command(name="agent_reload", description="Restart the bot after active and queued turns finish")(self.reload_after_drain)
 
+    def publish_cockpit(self):
+        """Publish observation only; no prompts, approvals, or worker control."""
+        root = Path(os.environ.get("AGENT_HOME", Path.home() / ".agent")) / "sessions"
+        threads = {}
+        if self.cockpit_connected:
+            for (key,) in self.db.execute("SELECT thread FROM sessions"):
+                drain = self.drains.get(key)
+                threads[str(key)] = {"state": self.runs.status(key), "queued": len(drain[1]) if drain else 0}
+        data = {"version": 1, "connected": self.cockpit_connected,
+                "sessions": str(root.resolve()), "threads": threads}
+        with tempfile.NamedTemporaryFile(mode="w", dir=STATE, prefix=".cockpit-", delete=False) as tmp:
+            path = Path(tmp.name)
+            try:
+                json.dump(data, tmp, separators=(",", ":"))
+                tmp.close()
+                path.replace(STATE / "cockpit.json")
+            finally:
+                path.unlink(missing_ok=True)
+
+    def update_cockpit(self):
+        # A failed optional heartbeat must not affect Discord execution.
+        with suppress(OSError, sqlite3.Error, RuntimeError):
+            self.publish_cockpit()
+
+    async def cockpit_loop(self):
+        while True:
+            self.update_cockpit()
+            await asyncio.sleep(2)
+
     async def setup_hook(self):
         await self.tree.sync()
+        self.cockpit_task = asyncio.create_task(self.cockpit_loop())
+
+    async def close(self):
+        if self.cockpit_task is not None:
+            self.cockpit_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self.cockpit_task
+            self.cockpit_task = None
+            self.cockpit_connected = False
+            self.update_cockpit()
+        await super().close()
+
+    async def on_resumed(self):
+        self.cockpit_connected = True
+        self.update_cockpit()
 
     async def on_ready(self):
+        self.cockpit_connected = True
+        self.update_cockpit()
         print("Discord bot connected; /agent, /agent_stop, /agent_status, /agent_settings, /agent_reload registered.", flush=True)
 
     async def reload_after_drain(self, interaction: discord.Interaction):
@@ -390,6 +439,8 @@ class AgentBot(discord.Client):
         return True, cleared
 
     async def on_disconnect(self):
+        self.cockpit_connected = False
+        self.update_cockpit()
         # No unobserved work or pending approval survives loss of Discord connectivity.
         for thread_id in self.drains.keys() | self.runs.active.keys():
             self.cancel_thread(thread_id)

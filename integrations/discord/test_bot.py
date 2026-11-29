@@ -79,14 +79,41 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         self.client.db.commit()
 
     async def asyncTearDown(self):
-        self.client.db.close()
         await self.client.close()
+        self.client.db.close()
         self.state.stop()
         self.temp.cleanup()
 
     def interaction(self, owner=bot.OWNER_ID):
         return SimpleNamespace(user=SimpleNamespace(id=owner), guild=object(), channel_id=self.thread.id,
                                response=SimpleNamespace(send_message=AsyncMock(), edit_message=AsyncMock()))
+
+    async def test_cockpit_status_tracks_connection_and_never_contains_queue_text(self):
+        path = bot.STATE / "cockpit.json"
+        key = self.thread.id
+        with patch.object(self.client.tree, "sync", AsyncMock()), \
+                patch.object(self.client.runs, "status", return_value="awaiting approval"), \
+                patch.object(self.client, "cancel_thread") as cancel, patch("builtins.print"):
+            await self.client.setup_hook()
+            task = self.client.cockpit_task
+            await asyncio.sleep(0)
+            self.assertFalse(json.loads(path.read_text())["connected"])
+            self.client.drains[key] = (None, ["private prompt"])
+            await self.client.on_ready()
+            live = json.loads(path.read_text())
+            self.assertTrue(live["connected"])
+            self.assertEqual(live["threads"], {str(key): {"state": "awaiting approval", "queued": 1}})
+            self.assertNotIn("private prompt", path.read_text())
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            await self.client.on_disconnect()
+            cancel.assert_called_once_with(key)
+            self.assertEqual(json.loads(path.read_text())["threads"], {})
+            await self.client.on_resumed()
+            self.assertTrue(json.loads(path.read_text())["connected"])
+            self.client.drains.clear()
+            await self.client.close()
+            self.assertTrue(task.cancelled())
+            self.assertFalse(json.loads(path.read_text())["connected"])
 
     async def test_only_owner_can_start_stop_or_approve(self):
         interaction = self.interaction(42)

@@ -32,11 +32,7 @@ pub(crate) struct Store {
 }
 
 pub(crate) fn directory() -> Result<PathBuf> {
-    let home = match std::env::var_os("AGENT_HOME") {
-        Some(home) => PathBuf::from(home),
-        None => PathBuf::from(std::env::var_os("HOME").ok_or("HOME is required")?).join(".agent"),
-    };
-    let root = home.join("sessions");
+    let root = location()?;
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -45,7 +41,15 @@ pub(crate) fn directory() -> Result<PathBuf> {
     Ok(root)
 }
 
-fn private(path: &Path, directory: bool) -> Result<()> {
+pub(crate) fn location() -> Result<PathBuf> {
+    let home = match std::env::var_os("AGENT_HOME") {
+        Some(home) => PathBuf::from(home),
+        None => PathBuf::from(std::env::var_os("HOME").ok_or("HOME is required")?).join(".agent"),
+    };
+    Ok(home.join("sessions"))
+}
+
+pub(crate) fn private(path: &Path, directory: bool) -> Result<()> {
     private_metadata(&fs::symlink_metadata(path)?, directory)
 }
 
@@ -64,7 +68,7 @@ fn private_metadata(meta: &fs::Metadata, directory: bool) -> Result<()> {
     Ok(())
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 128 && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
 }
 
