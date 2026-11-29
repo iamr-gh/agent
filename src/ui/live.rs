@@ -126,7 +126,7 @@ impl Typing {
     pub(super) fn read_line(&mut self) -> Result<String> {
         if !self.held {
             if let Some(message) = self.pending.pop_front() {
-                eprint!("> {}", super::display(&message));
+                Self::echo(&message)?;
                 self.delivered(message.clone());
                 return Ok(message);
             }
@@ -138,7 +138,9 @@ impl Typing {
                 if ready.is_some() || INTERRUPTED.load(Ordering::Relaxed) {
                     busy.finish(self)?;
                     crate::check_interrupt()?;
-                    return Ok(ready.unwrap());
+                    let line = ready.unwrap();
+                    Self::echo(&line)?;
+                    return Ok(line);
                 }
                 if busy.screen.lock().unwrap().error.is_some() {
                     busy.finish(self)?;
@@ -155,6 +157,16 @@ impl Typing {
             self.held = false;
         }
         result
+    }
+
+    fn echo(line: &str) -> io::Result<()> {
+        let stderr = io::stderr();
+        input::echo_line(
+            &mut stderr.lock(),
+            "> ",
+            line,
+            styles_enabled(stderr.is_terminal()),
+        )
     }
 
     fn supported() -> bool {
@@ -297,10 +309,15 @@ impl Screen {
                 self.height()
             )?;
         } else {
+            // Scroll with line feeds in the full screen. Explicit Scroll Up
+            // (CSI S) can discard earlier transcript rows instead of saving them.
+            write!(out, "\x1b7\x1b[{};1H", self.size.1)?;
+            for _ in 0..self.reserved() {
+                out.write_all(b"\n")?;
+            }
             write!(
                 out,
-                "\x1b7\x1b[{}S\x1b[1;{}r\x1b8\x1b[{}A\x1b7",
-                self.reserved(),
+                "\x1b[1;{}r\x1b8\x1b[{}A\x1b7",
                 self.height(),
                 self.reserved()
             )?;

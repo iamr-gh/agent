@@ -64,6 +64,7 @@ impl Process {
                 "--nocapture",
             ])
             .env(HELPER, "1")
+            .env("NO_COLOR", "1")
             .env("AGENT_CANCEL_ENDPOINT", endpoint)
             .env("AGENT_CANCEL_WORKSPACE", &fixture.0.root)
             .env("AGENT_CANCEL_APPROVAL", if approval { "1" } else { "0" })
@@ -439,6 +440,24 @@ fn long_input_backspaces_across_viewports_and_submits_exact_text() {
 }
 
 #[test]
+fn long_submitted_input_is_echoed_in_full_before_live_output() {
+    let fixture = Fixture::new();
+    let server = Server::new();
+    let mut process = Process::spawn(&fixture, &server.endpoint(), true, false);
+    process.expect("> ");
+    let prompt = format!("start {} end", "x".repeat(1000));
+    process.send(&format!("{prompt}\n"));
+    let (stream, body) = server.request();
+    assert_user_text(&body, &format!("{prompt}\n"));
+    process.expect(&format!("> {prompt}\r\n"));
+    // Reserve nine rows using full-screen line feeds before setting margins.
+    process.expect(&format!("\x1b7\x1b[24;1H{}\x1b[1;15r", "\r\n".repeat(9)));
+    done(stream);
+    process.expect("> ");
+    process.quit();
+}
+
+#[test]
 fn cursor_editing_and_history_preserve_the_draft() {
     let fixture = Fixture::new();
     let server = Server::new();
@@ -527,9 +546,11 @@ fn live_queue_is_fifo_and_unfinished_draft_survives_busy_turns() {
     done(stream);
     let (stream, body) = server.request();
     assert_user_text(&body, "second\n");
+    process.expect("> second\r\n");
     done(stream);
     let (stream, body) = server.request();
     assert_user_text(&body, "third\n");
+    process.expect("> third\r\n");
     done(stream);
     process.expect("界e\u{301} abc");
     // Cursor was between b and c, not at the end, throughout both queued turns.
@@ -687,12 +708,14 @@ fn escape_preserves_queue_and_draft_without_automatic_drain() {
     process.send("X\n");
     let (stream, body) = server.request();
     assert_user_text(&body, "draft abXc\n");
+    process.expect("> draft abXc\r\n");
     done(stream);
     process.expect("Paused");
     assert!(matches!(server.0.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
     process.send("\x1b[A\n");
     let (stream, body) = server.request();
     assert_user_text(&body, "second pending\n");
+    process.expect("> second pending\r\n");
     done(stream);
     process.expect("Paused");
     assert!(matches!(server.0.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));

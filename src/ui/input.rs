@@ -133,6 +133,7 @@ pub(super) fn wrapped_cursor(text: &str, cursor: usize, width: usize) -> (usize,
     (row, column)
 }
 
+#[cfg(test)]
 fn redraw(
     out: &mut impl Write,
     text: &str,
@@ -156,14 +157,10 @@ fn redraw_cursor(
     let (cursor_row, column) = wrapped_cursor(text, cursor, size.0 - 1);
     let start = cursor_row.saturating_sub(size.1 - 2);
     let visible = &rows[start..rows.len().min(start + size.1 - 1)];
-    write!(out, "\r")?;
-    let up = painted_rows.saturating_sub(1).min(size.1 - 1);
-    if up > 0 {
-        write!(out, "\x1b[{up}A")?;
-    }
+    clear_draft(out, size.1, *painted_rows)?;
     write!(
         out,
-        "\x1b[J{}",
+        "{}",
         ui::styled(&visible.join("\r\n"), ui::Style::Input, styled)
     )?;
     let below = visible.len() - 1 - (cursor_row - start);
@@ -177,6 +174,28 @@ fn redraw_cursor(
         }
     }
     *painted_rows = cursor_row - start + 1;
+    out.flush()
+}
+
+fn clear_draft(out: &mut impl Write, height: usize, painted_rows: usize) -> io::Result<()> {
+    write!(out, "\r")?;
+    let up = painted_rows.saturating_sub(1).min(height - 1);
+    if up > 0 {
+        write!(out, "\x1b[{up}A")?;
+    }
+    out.write_all(b"\x1b[J")
+}
+
+pub(super) fn echo_line(
+    out: &mut impl Write,
+    prompt: &str,
+    line: &str,
+    styled: bool,
+) -> io::Result<()> {
+    if !line.is_empty() {
+        let text = format!("{prompt}{}", ui::display(line.trim_end_matches('\n')));
+        writeln!(out, "{}", ui::styled(&text, ui::Style::Input, styled))?;
+    }
     out.flush()
 }
 
@@ -443,13 +462,11 @@ fn edit_line(prompt: &str, history: &[String], draft: &mut Draft) -> Result<Stri
             return Ok(String::new());
         }
         check_interrupt()?;
-        let text = format!("{prompt}{}", draft.editor.line);
         if let Some(line) = draft.key(byte, history) {
-            if !line.is_empty() {
-                redraw(&mut out, &text, size, &mut painted_rows, styled)?;
-                writeln!(out)?;
-                out.flush()?;
-            }
+            clear_draft(&mut out, size.1, painted_rows)?;
+            // The viewport can hide part of a long draft. Commit the full line
+            // to the transcript and let the terminal wrap it normally.
+            echo_line(&mut out, prompt, &line, styled)?;
             return Ok(line);
         }
         dirty = true;
